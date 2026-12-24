@@ -35,7 +35,8 @@ class TerminalModule(TerminalBase):
     terminal_stdout_re = [
         re.compile(br"[\r\n]?[\w+\-\.:\/\[\]]+(?:\([^\)]+\)){,3}(?:>|#) ?$"),
         re.compile(br"\[\w+\@[\w\-\.]+(?: [^\]])\] ?[>#\$] ?$"),
-        re.compile(br">[\r\n]?")
+        # Anchored: a bare ">" also occurs inside output, e.g. "*>" in BGP tables
+        re.compile(br"[\r\n]> ?$")
     ]
 
     # Errors

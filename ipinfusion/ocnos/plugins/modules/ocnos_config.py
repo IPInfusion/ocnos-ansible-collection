@@ -62,7 +62,10 @@ options:
         either be the full path on the Ansible control host or a relative
         path from the playbook or role root directory.  This argument is
         mutually exclusive with I(lines), I(parents).
+      - The file is processed as a Jinja2 template.  C(template) is the
+        preferred name, C(src) keeps working.
     type: path
+    aliases: ['template']
   before:
     description:
       - The ordered set of commands to push on to the command stack if
@@ -186,6 +189,10 @@ EXAMPLES = """
     src: config.cfg
     backup: yes
 
+- name: configure from a Jinja2 template
+  ipinfusion.ocnos.ocnos_config:
+    template: templates/users.j2
+
 - name: configurable backup path
   ipinfusion.ocnos.ocnos_config:
     src: config.cfg
@@ -244,6 +251,43 @@ def get_candidate(module):
     return candidate
 
 
+def preview_diff(running, updates):
+    """Return the running-config before and after `updates`, for --diff.
+
+    The result is a preview: only an exact `no <line>` removes a line. Any other
+    command that has no matching line is shown as an added line, also when the
+    device would replace an existing value.
+    """
+    lines = [(tuple(item.parents) + (item.text,), item.raw.rstrip()) for item in running.items]
+    before = [raw for path, raw in lines]
+
+    for item in updates:
+        parents = tuple(item.parents)
+        path = parents + (item.text,)
+        if any(known == path for known, raw in lines):
+            continue  # an existing parent, sent to enter its section
+
+        if item.text.startswith('no '):
+            target = parents + (item.text[3:],)
+            kept = [line for line in lines if line[0][:len(target)] != target]
+            if len(kept) != len(lines):
+                lines = kept
+                continue
+
+        position = len(lines)
+        if lines and lines[-1][0] == ('end',):
+            position -= 1
+        if parents:
+            section = [i for i, line in enumerate(lines) if line[0][:len(parents)] == parents]
+            if section:
+                position = section[-1] + 1
+        lines.insert(position, (path, ' ' * len(parents) + item.text))
+
+    after = [raw for path, raw in lines]
+    return dict(before='\n'.join(before) + '\n', after='\n'.join(after) + '\n',
+                before_header='running-config', after_header='running-config')
+
+
 def run(module, result):
     match = module.params['match']
     replace = module.params['replace']
@@ -262,6 +306,8 @@ def run(module, result):
         commands = candidate.items
 
     if commands:
+        # The full config is only added on request, it holds password hashes
+        preview = preview_diff(get_running_config(module), commands) if module._diff else None
         commands = dumps(commands, 'commands').split('\n')
 
         if any((module.params['lines'], module.params['src'])):
@@ -273,7 +319,10 @@ def run(module, result):
 
             result['commands'] = commands
 
-        diff = load_config(module, commands, commit=module.params['commit'])
+        if check_mode:
+            diff = list(commands)
+        else:
+            diff = load_config(module, commands, commit=module.params['commit'])
         if diff_ignore_lines:
             final_diff =[]
             for each_line in diff:
@@ -295,10 +344,10 @@ def run(module, result):
                      diff.remove(each_diff_line)
                      check_for_diff = 1
 
-            result['diff'] = dict(prepared=diff)
+            result['diff'] = preview or dict(prepared='\n'.join(diff) + '\n')
             result['changed'] = True
         else:
-            result['diff'] = dict(prepared=diff)
+            result['diff'] = preview or dict(prepared='\n'.join(diff) + '\n')
             result['changed'] = True
 
     running_config = module.params['running_config']
@@ -326,7 +375,7 @@ def main():
         dir_path=dict(type='path')
     )
     argument_spec = dict(
-        src=dict(type='path'),
+        src=dict(type='path', aliases=['template']),
         commit=dict(type='bool', default=True),
 
         lines=dict(aliases=['commands'], type='list'),
