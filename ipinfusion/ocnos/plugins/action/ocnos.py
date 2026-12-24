@@ -118,7 +118,7 @@ class ActionModule(ActionNetworkModule):
         searchpath = [working_path]
         if self._task._role is not None:
             searchpath.append(self._task._role._role_path)
-            searchpath.extend(role._role_path for role in self._task._block.get_dep_chain() or [])
+            searchpath.extend(role._role_path for role in self._task.get_dep_chain() or [])
         searchpath.append(os.path.dirname(source))
         self._templar.environment.loader.searchpath = searchpath
 
