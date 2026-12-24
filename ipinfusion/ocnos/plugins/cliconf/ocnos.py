@@ -194,7 +194,7 @@ class Cliconf(CliconfBase):
             self.send_command('end')
 
         if commit and not ignored:
-            raise AnsibleConnectionFailure
+            raise AnsibleConnectionFailure(commitresult)
             #results.append("ERROR %s" % str(e))
             #pass
 

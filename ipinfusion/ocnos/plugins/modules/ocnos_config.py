@@ -371,6 +371,11 @@ def run(module, result):
             diff = list(commands)
         else:
             diff = load_config(module, commands, commit=module.params['commit'])
+            for response in diff or []:
+                # The cliconf plugin carries on after these, the line may not be applied
+                if response.startswith('IGNORED'):
+                    module.warn('The switch refused a command, continued anyway: %s'
+                                % ' '.join(response[len('IGNORED'):].split()))
         if diff_ignore_lines:
             final_diff =[]
             for each_line in diff:
