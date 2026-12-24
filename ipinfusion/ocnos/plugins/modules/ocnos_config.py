@@ -251,15 +251,42 @@ def get_candidate(module):
     return candidate
 
 
-def preview_diff(running, updates):
-    """Return the running-config before and after `updates`, for --diff.
+# Commands of which only one can exist, so a new value replaces the old line
+SINGLE_VALUE = re.compile(r'(description|mtu|hostname|router-id|neighbor \S+ description) ')
 
-    The result is a preview: only an exact `no <line>` removes a line. Any other
-    command that has no matching line is shown as an added line, also when the
-    device would replace an existing value.
+
+def preview_diff(running, candidate, updates):
+    """Return one diff per changed section (interface, router, ...), for --diff.
+
+    Every section is shown completely. Commands in configure mode are shown
+    without surrounding lines. The result is a preview, made without asking the
+    device: a `no <line>` that matches nothing is shown as an added line, and only
+    the SINGLE_VALUE commands are known to replace an existing line.
     """
-    lines = [(tuple(item.parents) + (item.text,), item.raw.rstrip()) for item in running.items]
-    before = [raw for path, raw in lines]
+    original = [(tuple(item.parents) + (item.text,), item.raw.rstrip()) for item in running.items]
+    lines = list(original)
+    wanted = [tuple(item.parents) + (item.text,) for item in candidate.items]
+    sections = []
+    removed, added = [], []
+
+    def end_of(path):
+        """Index after `path` and everything below it, None if it is not there"""
+        found = [i for i, line in enumerate(lines) if line[0][:len(path)] == path]
+        return found[-1] + 1 if found else None
+
+    def record(path, raw, target, is_section):
+        if len(path) > 1 or is_section:
+            if path[0] not in sections:
+                sections.append(path[0])
+        else:
+            target.append(raw)
+
+    def remove(path):
+        gone = [line for line in lines if line[0][:len(path)] == path]
+        if gone:
+            record(path, gone[0][1], removed, len(gone) > 1)
+            lines[:] = [line for line in lines if line not in gone]
+        return bool(gone)
 
     for item in updates:
         parents = tuple(item.parents)
@@ -267,25 +294,47 @@ def preview_diff(running, updates):
         if any(known == path for known, raw in lines):
             continue  # an existing parent, sent to enter its section
 
-        if item.text.startswith('no '):
-            target = parents + (item.text[3:],)
-            kept = [line for line in lines if line[0][:len(target)] != target]
-            if len(kept) != len(lines):
-                lines = kept
-                continue
+        if item.text.startswith('no ') and remove(parents + (item.text[3:],)):
+            continue
 
-        position = len(lines)
-        if lines and lines[-1][0] == ('end',):
-            position -= 1
-        if parents:
-            section = [i for i, line in enumerate(lines) if line[0][:len(parents)] == parents]
-            if section:
-                position = section[-1] + 1
-        lines.insert(position, (path, ' ' * len(parents) + item.text))
+        position = None
+        single = SINGLE_VALUE.match(item.text)
+        if single:
+            for i, (known, raw) in enumerate(lines):
+                if known[:-1] == parents and known[-1].startswith(single.group(0)):
+                    remove(known)
+                    position = i
+                    break
 
-    after = [raw for path, raw in lines]
-    return dict(before='\n'.join(before) + '\n', after='\n'.join(after) + '\n',
-                before_header='running-config', after_header='running-config')
+        if position is None and path in wanted:
+            # Put it after the line that precedes it in the wanted configuration
+            for previous in reversed(wanted[:wanted.index(path)]):
+                if previous[:-1] == parents:
+                    position = end_of(previous)
+                    if position is not None:
+                        break
+        if position is None and parents:
+            position = end_of(parents)
+        if position is None:
+            position = len(lines)
+            if lines and lines[-1][0] == ('end',):
+                position -= 1
+
+        raw = ' ' * len(parents) + item.text
+        record(path, raw, added, item.has_children)
+        lines.insert(position, (path, raw))
+
+    def section_diff(name, before, after):
+        return dict(before=''.join(line + '\n' for line in before),
+                    after=''.join(line + '\n' for line in after),
+                    before_header=name, after_header=name)
+
+    diffs = [section_diff('configure', removed, added)] if removed or added else []
+    for name in sections:
+        diffs.append(section_diff(name,
+                                  [raw for path, raw in original if path[0] == name],
+                                  [raw for path, raw in lines if path[0] == name]))
+    return diffs
 
 
 def run(module, result):
@@ -306,8 +355,7 @@ def run(module, result):
         commands = candidate.items
 
     if commands:
-        # The full config is only added on request, it holds password hashes
-        preview = preview_diff(get_running_config(module), commands) if module._diff else None
+        preview = preview_diff(get_running_config(module), candidate, commands) if module._diff else None
         commands = dumps(commands, 'commands').split('\n')
 
         if any((module.params['lines'], module.params['src'])):
