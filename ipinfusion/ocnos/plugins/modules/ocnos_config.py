@@ -62,7 +62,10 @@ options:
         either be the full path on the Ansible control host or a relative
         path from the playbook or role root directory.  This argument is
         mutually exclusive with I(lines), I(parents).
+      - The file is processed as a Jinja2 template.  C(template) is the
+        preferred name, C(src) keeps working.
     type: path
+    aliases: ['template']
   before:
     description:
       - The ordered set of commands to push on to the command stack if
@@ -186,6 +189,10 @@ EXAMPLES = """
     src: config.cfg
     backup: yes
 
+- name: configure from a Jinja2 template
+  ipinfusion.ocnos.ocnos_config:
+    template: templates/users.j2
+
 - name: configurable backup path
   ipinfusion.ocnos.ocnos_config:
     src: config.cfg
@@ -244,6 +251,92 @@ def get_candidate(module):
     return candidate
 
 
+# Commands of which only one can exist, so a new value replaces the old line
+SINGLE_VALUE = re.compile(r'(description|mtu|hostname|router-id|neighbor \S+ description) ')
+
+
+def preview_diff(running, candidate, updates):
+    """Return one diff per changed section (interface, router, ...), for --diff.
+
+    Every section is shown completely. Commands in configure mode are shown
+    without surrounding lines. The result is a preview, made without asking the
+    device: a `no <line>` that matches nothing is shown as an added line, and only
+    the SINGLE_VALUE commands are known to replace an existing line.
+    """
+    original = [(tuple(item.parents) + (item.text,), item.raw.rstrip()) for item in running.items]
+    lines = list(original)
+    wanted = [tuple(item.parents) + (item.text,) for item in candidate.items]
+    sections = []
+    removed, added = [], []
+
+    def end_of(path):
+        """Index after `path` and everything below it, None if it is not there"""
+        found = [i for i, line in enumerate(lines) if line[0][:len(path)] == path]
+        return found[-1] + 1 if found else None
+
+    def record(path, raw, target, is_section):
+        if len(path) > 1 or is_section:
+            if path[0] not in sections:
+                sections.append(path[0])
+        else:
+            target.append(raw)
+
+    def remove(path):
+        gone = [line for line in lines if line[0][:len(path)] == path]
+        if gone:
+            record(path, gone[0][1], removed, len(gone) > 1)
+            lines[:] = [line for line in lines if line not in gone]
+        return bool(gone)
+
+    for item in updates:
+        parents = tuple(item.parents)
+        path = parents + (item.text,)
+        if any(known == path for known, raw in lines):
+            continue  # an existing parent, sent to enter its section
+
+        if item.text.startswith('no ') and remove(parents + (item.text[3:],)):
+            continue
+
+        position = None
+        single = SINGLE_VALUE.match(item.text)
+        if single:
+            for i, (known, raw) in enumerate(lines):
+                if known[:-1] == parents and known[-1].startswith(single.group(0)):
+                    remove(known)
+                    position = i
+                    break
+
+        if position is None and path in wanted:
+            # Put it after the line that precedes it in the wanted configuration
+            for previous in reversed(wanted[:wanted.index(path)]):
+                if previous[:-1] == parents:
+                    position = end_of(previous)
+                    if position is not None:
+                        break
+        if position is None and parents:
+            position = end_of(parents)
+        if position is None:
+            position = len(lines)
+            if lines and lines[-1][0] == ('end',):
+                position -= 1
+
+        raw = ' ' * len(parents) + item.text
+        record(path, raw, added, item.has_children)
+        lines.insert(position, (path, raw))
+
+    def section_diff(name, before, after):
+        return dict(before=''.join(line + '\n' for line in before),
+                    after=''.join(line + '\n' for line in after),
+                    before_header=name, after_header=name)
+
+    diffs = [section_diff('configure', removed, added)] if removed or added else []
+    for name in sections:
+        diffs.append(section_diff(name,
+                                  [raw for path, raw in original if path[0] == name],
+                                  [raw for path, raw in lines if path[0] == name]))
+    return diffs
+
+
 def run(module, result):
     match = module.params['match']
     replace = module.params['replace']
@@ -262,6 +355,7 @@ def run(module, result):
         commands = candidate.items
 
     if commands:
+        preview = preview_diff(get_running_config(module), candidate, commands) if module._diff else None
         commands = dumps(commands, 'commands').split('\n')
 
         if any((module.params['lines'], module.params['src'])):
@@ -273,7 +367,15 @@ def run(module, result):
 
             result['commands'] = commands
 
-        diff = load_config(module, commands, commit=module.params['commit'])
+        if check_mode:
+            diff = list(commands)
+        else:
+            diff = load_config(module, commands, commit=module.params['commit'])
+            for response in diff or []:
+                # The cliconf plugin carries on after these, the line may not be applied
+                if response.startswith('IGNORED'):
+                    module.warn('The switch refused a command, continued anyway: %s'
+                                % ' '.join(response[len('IGNORED'):].split()))
         if diff_ignore_lines:
             final_diff =[]
             for each_line in diff:
@@ -295,10 +397,10 @@ def run(module, result):
                      diff.remove(each_diff_line)
                      check_for_diff = 1
 
-            result['diff'] = dict(prepared=diff)
+            result['diff'] = preview or dict(prepared='\n'.join(diff) + '\n')
             result['changed'] = True
         else:
-            result['diff'] = dict(prepared=diff)
+            result['diff'] = preview or dict(prepared='\n'.join(diff) + '\n')
             result['changed'] = True
 
     running_config = module.params['running_config']
@@ -326,7 +428,7 @@ def main():
         dir_path=dict(type='path')
     )
     argument_spec = dict(
-        src=dict(type='path'),
+        src=dict(type='path', aliases=['template']),
         commit=dict(type='bool', default=True),
 
         lines=dict(aliases=['commands'], type='list'),

@@ -62,13 +62,25 @@ ignored_errors = [
         re.compile(r"%% RT cannot be configured without RD configured"),
         re.compile(r"%%VNID already mapped to access-if"),
         re.compile(r"%% All dynamic routes on this physical port will be lost due to this ESI/system mac change"),
+        # Idempotent re-runs: the device already holds the requested state (issue #12)
+        re.compile(r"%% Already disabled by default"),
+        re.compile(r"%% Given configuration already exists"),
 ]
 
 
 
 class Cliconf(CliconfBase):
 
+    def __init__(self, *args, **kwargs):
+        super(Cliconf, self).__init__(*args, **kwargs)
+        self._device_info = {}
+
     def get_device_info(self):
+        # Every task asks for the capabilities, which include this. The cliconf lives as
+        # long as the connection, so ask the device only once.
+        if self._device_info:
+            return self._device_info
+
         device_info = {}
 
         device_info['network_os'] = 'ocnos'
@@ -90,7 +102,8 @@ class Cliconf(CliconfBase):
         else:
             device_info['network_os_hostname'] = "NA"
 
-        return device_info
+        self._device_info = device_info
+        return self._device_info
 
     def get_device_operations(self):
         return {
@@ -181,7 +194,7 @@ class Cliconf(CliconfBase):
             self.send_command('end')
 
         if commit and not ignored:
-            raise AnsibleConnectionFailure
+            raise AnsibleConnectionFailure(commitresult)
             #results.append("ERROR %s" % str(e))
             #pass
 
@@ -260,8 +273,9 @@ class Cliconf(CliconfBase):
                 raise AnsibleConnectionFailure(message=u'cli prompt is not identified from the last received'
                                                        u' response window: %s' % self._connection._last_recv_window)
 
-            if to_text(out, errors='surrogate_then_replace').strip().endswith(')#'):
+            prompt = to_text(out, errors='surrogate_then_replace').strip()
+            if prompt.endswith(')#'):
                 self._connection.queue_message('vvvv', 'In Config mode, sending exit to device')
                 self._connection.send_command('exit')
-            else:
+            elif not prompt.endswith('#'):
                 self._connection.send_command('enable')

@@ -16,16 +16,24 @@
 from __future__ import (absolute_import, division, print_function)
 __metaclass__ = type
 
+import os
 import sys
 import copy
 
 from ansible import constants as C
+from ansible.errors import AnsibleError
 from ansible_collections.ansible.netcommon.plugins.action.network import ActionModule as ActionNetworkModule
 from ansible_collections.ipinfusion.ocnos.plugins.module_utils.ocnos import ocnos_provider_spec
 from ansible_collections.ansible.netcommon.plugins.module_utils.network.common.utils import load_provider
 from ansible.module_utils.connection import Connection
 from ansible.module_utils._text import to_text
 from ansible.utils.display import Display
+
+try:
+    from ansible.template import trust_as_template  # ansible-core 2.19+
+except ImportError:
+    def trust_as_template(value):
+        return value
 
 display = Display()
 
@@ -36,6 +44,11 @@ class ActionModule(ActionNetworkModule):
         del tmp  # tmp no longer has any effect
 
         self._config_module = True if '_config' in self._task.action else False
+        if self._config_module and 'template' in self._task.args:
+            if 'src' in self._task.args:
+                return {'failed': True, 'msg': "parameters are mutually exclusive: src|template"}
+            self._task.args['src'] = self._task.args.pop('template')
+
         socket_path = None
         if self._play_context.connection == 'local':
             provider = load_provider(ocnos_provider_spec, self._task.args)
@@ -72,11 +85,41 @@ class ActionModule(ActionNetworkModule):
 
         conn = Connection(socket_path)
         out = conn.get_prompt()
-        if to_text(out, errors='surrogate_then_replace').strip().endswith(')#'):
+        prompt = to_text(out, errors='surrogate_then_replace').strip()
+        if prompt.endswith(')#'):
             display.vvvv('In Config mode, sending exit to device', self._play_context.remote_addr)
             conn.send_command('exit')
-        else:
+        elif not prompt.endswith('#'):
             conn.send_command('enable')
 
         result = super(ActionModule, self).run(task_vars=task_vars)
         return result
+
+    def _handle_src_option(self, convert_data=True):
+        """Template `src` (alias `template`) here: netcommon deprecated doing this for us and removes it after 2028-01-01"""
+        src = self._task.args.get('src')
+        working_path = self._get_working_path()
+
+        if os.path.isabs(src):
+            source = src
+        else:
+            source = (self._loader.path_dwim_relative(working_path, 'templates', src)
+                      or self._loader.path_dwim_relative(working_path, src))
+
+        if not source or not os.path.exists(source):
+            raise AnsibleError('path specified in src not found')
+
+        try:
+            with open(source, 'rb') as f:
+                template_data = to_text(f.read(), errors='surrogate_or_strict')
+        except (IOError, OSError) as e:
+            raise AnsibleError('unable to load src file %s: %s' % (source, to_text(e)))
+
+        searchpath = [working_path]
+        if self._task._role is not None:
+            searchpath.append(self._task._role._role_path)
+            searchpath.extend(role._role_path for role in self._task.get_dep_chain() or [])
+        searchpath.append(os.path.dirname(source))
+        self._templar.environment.loader.searchpath = searchpath
+
+        self._task.args['src'] = self._templar.template(trust_as_template(template_data))
